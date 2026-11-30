@@ -1,90 +1,120 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Rai09Tejas/KnowledgeMapper/main/docs/architecture.svg" width="100%" alt="Knowledge Mapper architecture" />
+</p>
+
 # Knowledge Mapper
 
-A Go GraphQL API for a connected knowledge graph. Neo4j stores elements and typed relationships; the API exposes them at a separate GraphQL endpoint.
+**A graph-backed API for capturing concepts, connecting them, and retrieving local context.**
 
-## Local setup — Neo4j plus API
+[Source code](https://github.com/Rai09Tejas/KnowledgeMapper) · [Product brief](docs/PRD.md)
 
-### 1. Requirements
+> **Project type:** working MVP / backend engineering sample  
+> **Stack:** Go 1.22 · GraphQL · Neo4j · Docker Compose
 
-- Docker Desktop must be running.
-- Go 1.22 or later must be installed.
+## The problem
 
-### 2. Start Neo4j
+A flat collection of notes makes relationships between concepts difficult to query. Knowledge Mapper models the information as **elements** and **typed, directed relationships**, then exposes graph operations through one GraphQL endpoint.
 
-From the project root, run:
+The workflow: create an element, connect it to another element, search the graph, and inspect the neighbourhood around a selected node.
 
-```sh
-docker compose up -d
-docker compose ps
-```
+## What is implemented
 
-The `neo4j` service should show `Up`. Its first launch downloads the database image, which can take a few minutes. If it does not start, inspect the logs with `docker compose logs neo4j`.
+- Create and retrieve knowledge elements with a title, kind, description and string metadata.
+- Create directed relationships between existing elements.
+- List and search elements by text and optional kind.
+- Retrieve an element's immediate graph neighbourhood.
+- Run against an in-memory store or Neo4j using the same API.
+- Expose a health endpoint and shut down the HTTP server gracefully.
 
-Neo4j's own browser is available at http://localhost:7474. Sign in with `neo4j` and `knowledge-mapper-dev`. This is **not** the application API.
+## Architecture and the main design decision
 
-### 3. Start Knowledge Mapper
+The GraphQL layer depends on a small storage interface, not directly on Neo4j.
 
-Open a second terminal in the project root and run:
+- **Memory store:** selected when no Neo4j URI is configured. It keeps local development and unit tests independent of an external database.
+- **Neo4j store:** selected through environment configuration when durable graph persistence is needed.
+- **GraphQL layer:** resolves requests through the storage interface, so the API contract does not need to change when the storage mode changes.
 
-```sh
-NEO4J_URI=neo4j://localhost:7687 \
-NEO4J_USERNAME=neo4j \
-NEO4J_PASSWORD=knowledge-mapper-dev \
+The Neo4j implementation passes values as Cypher parameters rather than building query strings from user input. The HTTP server also uses request contexts and a bounded graceful-shutdown window.
+
+## API surface
+
+| Operation | Purpose |
+|---|---|
+| Query `element(id)` | Retrieve one element |
+| Query `elements(kind, limit)` | List elements, optionally filtered by kind |
+| Query `searchElements(query, kind, limit)` | Search titles and descriptions |
+| Query `neighborhood(id)` | Return a node and its adjacent nodes/relationships |
+| Mutation `createElement(...)` | Add an element |
+| Mutation `createRelationship(...)` | Connect two existing elements |
+
+Example mutation:
+
+~~~~graphql
+mutation CreateElement {
+  createElement(
+    title: "GraphQL"
+    kind: "technology"
+    description: "API query language"
+  ) {
+    id
+    title
+    kind
+  }
+}
+~~~~
+
+## Run it locally
+
+Requirements: Go 1.22+.
+
+### Run without a database
+
+From the repository root:
+
+~~~~sh
+go test ./...
 go run ./cmd/server
-```
+~~~~
 
-Keep this terminal running. The application API is now at http://localhost:8080/graphql. Check it with:
+Check the health endpoint with `curl http://localhost:8080/healthz`. The GraphQL endpoint is `http://localhost:8080/graphql`.
 
-```sh
-curl http://localhost:8080/healthz
-```
+### Run with Neo4j
 
-It must return `ok` before sending GraphQL requests.
+~~~~sh
+docker compose up -d
+export NEO4J_URI=neo4j://localhost:7687
+export NEO4J_USERNAME=neo4j
+export NEO4J_PASSWORD=knowledge-mapper-dev
+go run ./cmd/server
+~~~~
 
-### 4. Create an element
+Neo4j Browser is available at `http://localhost:7474`. Stop the database with `docker compose down`.
 
-Run this in a third terminal. It uses GraphQL variables, avoiding fragile quote escaping:
+The credentials in the Compose file are for local development only. Replace them before using any shared or deployed environment.
 
-```sh
-curl -X POST http://localhost:8080/graphql \
-  -H 'content-type: application/json' \
-  -d '{"query":"mutation CreateElement($title: String!, $kind: String!) { createElement(title: $title, kind: $kind) { id title kind } }","variables":{"title":"GraphQL","kind":"technology"}}'
-```
+## Where to inspect the code
 
-Copy the returned `id`. Create a second element with the same command, changing the title and kind.
+| Concern | File |
+|---|---|
+| GraphQL schema, HTTP handler and resolvers | [internal/api/graphql.go](internal/api/graphql.go) |
+| Shared storage contract | [internal/graph/store.go](internal/graph/store.go) |
+| In-memory graph implementation | [internal/graph/memory.go](internal/graph/memory.go) |
+| Neo4j implementation | [internal/graph/neo4j.go](internal/graph/neo4j.go) |
+| Process lifecycle and graceful shutdown | [cmd/server/main.go](cmd/server/main.go) |
+| Product requirements and scope | [docs/PRD.md](docs/PRD.md) |
 
-### 5. Connect two elements
+## Tests and current boundaries
 
-Replace `SOURCE_ID` and `TARGET_ID` with the two IDs returned above:
+The committed tests currently exercise in-memory neighbourhood retrieval, rejection of a relationship when its referenced elements do not exist, and a GraphQL handler path that creates an element using the in-memory store.
 
-```sh
-curl -X POST http://localhost:8080/graphql \
-  -H 'content-type: application/json' \
-  -d '{"query":"mutation CreateRelationship($source: ID!, $target: ID!) { createRelationship(sourceId: $source, targetId: $target, kind: \"REFERENCES\") { id kind sourceId targetId } }","variables":{"source":"SOURCE_ID","target":"TARGET_ID"}}'
-```
+The repository does **not** currently demonstrate authentication, tenant isolation, a visual interface, Neo4j integration tests, or production-scale performance testing. Search is a case-insensitive substring match; it is not a relevance-ranked search engine.
 
-### 6. Inspect an element's graph
+## What I would improve next
 
-Replace `ELEMENT_ID` with one of the IDs:
+1. Add Neo4j integration tests, ideally against an ephemeral database in CI.
+2. Add pagination and explicit query limits to the public API contract.
+3. Define stronger constraints for element and relationship types.
+4. Add authentication and tenant-scoped access before exposing user data.
+5. Add structured observability around query latency and persistence errors.
 
-```sh
-curl -X POST http://localhost:8080/graphql \
-  -H 'content-type: application/json' \
-  -d '{"query":"query Neighborhood($id: ID!) { neighborhood(id: $id) { element { id title kind } nodes { id title kind } relationships { kind sourceId targetId } } }","variables":{"id":"ELEMENT_ID"}}'
-```
-
-## Important ports
-
-| Address | Purpose |
-| --- | --- |
-| http://localhost:7474 | Neo4j Browser UI — use this to inspect the database. |
-| `neo4j://localhost:7687` | Neo4j Bolt connection used by the Go server. |
-| http://localhost:8080/graphql | Knowledge Mapper GraphQL API — send mutations and queries here. |
-
-## Running without Neo4j
-
-For a temporary in-memory graph, omit the three `NEO4J_*` variables and run `go run ./cmd/server`. Data is lost when the process stops.
-
-To stop the local database, run `docker compose down`. Add `-v` only if you deliberately want to delete all Neo4j data.
-
-See [the PRD](docs/PRD.md) for MVP scope and decisions.
+The goal is not to claim a production graph platform. It is to make the API/storage boundary, graph model and trade-offs small enough to inspect and discuss.
